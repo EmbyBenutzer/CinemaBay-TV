@@ -1,0 +1,109 @@
+name: CinemaBay direct downloads
+on:
+  release:
+    types: [published, edited, released]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: cinemabay-direct-downloads
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'EmbyBenutzer/CinemaBay-TV' && (github.event_name != 'release' || (github.event.release.tag_name != 'downloads' && !github.event.release.prerelease))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify and refresh stable packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import hashlib, json, re, subprocess, tempfile
+          from pathlib import Path
+          
+          repo = "EmbyBenutzer/CinemaBay-TV"
+          base = f"repos/{repo}/releases"
+          targets = [
+              ("mobile-v", "CinemaBay-Mobile-{}.apk", "CinemaBay-Mobile.apk"),
+              ("v", "CinemaBay-{}.apk", "CinemaBay-TV.apk"),
+              ("windows-v", "CinemaBay-Windows-{}.zip", "CinemaBay-PC.zip"),
+          ]
+          
+          def gh(*args):
+              return subprocess.check_output(["gh", *args])
+          
+          def api(path, *args):
+              return json.loads(gh("api", path, *args))
+          
+          def rename(asset, name):
+              return api(f"{base}/assets/{asset['id']}", "-X", "PATCH", "-f", f"name={name}")
+          
+          def check(asset, digest):
+              if asset["state"] != "uploaded" or asset.get("digest") != digest:
+                  raise RuntimeError(f"Checksum mismatch: {asset['name']}")
+          
+          def sync(releases, prefix, template, dest):
+              versions = {}
+              for r in releases:
+                  if r["draft"] or r["prerelease"]:
+                      continue
+                  match = re.fullmatch(re.escape(prefix) + r"(\d+)\.(\d+)\.(\d+)", r["tag_name"])
+                  if match:
+                      versions[tuple(map(int, match.groups()))] = r
+              release = versions[max(versions)]
+              tag = release["tag_name"]
+              filename = template.format(tag[len(prefix):])
+              source = next(a for a in release["assets"] if a["name"] == filename)
+              digest = source.get("digest") or ""
+              if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+                  raise RuntimeError(f"Missing SHA-256: {filename}")
+              check(source, digest)
+              mirror = api(f"{base}/tags/downloads")
+              if mirror["tag_name"] != "downloads" or not mirror["prerelease"] or mirror["draft"]:
+                  raise RuntimeError("Unexpected download destination")
+              assets = {a["name"]: a for a in mirror["assets"]}
+              old = assets.get(dest)
+              backup = dest + ".previous"
+              if not old and backup in assets:
+                  old = rename(assets.pop(backup), dest)
+              print(tag, "->", dest, flush=True)
+              if old and old.get("digest") == digest:
+                  check(old, digest)
+                  return
+              stage = dest + ".pending"
+              with tempfile.TemporaryDirectory() as folder:
+                  path = Path(folder) / stage
+                  gh("release", "download", tag, "-R", repo, "-p", filename, "-O", str(path))
+                  with path.open("rb") as f:
+                      if "sha256:" + hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                          raise RuntimeError("Source checksum mismatch")
+                  gh("release", "upload", "downloads", str(path), "-R", repo, "--clobber")
+              new = next(a for a in api(f"{base}/tags/downloads")["assets"] if a["name"] == stage)
+              check(new, digest)
+              if old:
+                  if backup in assets:
+                      gh("api", "-X", "DELETE", f"{base}/assets/{assets[backup]['id']}")
+                  rename(old, backup)
+              try:
+                  check(rename(new, dest), digest)
+              except Exception:
+                  if old:
+                      rename(old, dest)
+                  raise
+              if old:
+                  gh("api", "-X", "DELETE", f"{base}/assets/{old['id']}")
+          
+          pages = api(f"{base}?per_page=100", "--paginate", "--slurp")
+          releases = [r for page in pages for r in page]
+          errors = []
+          for target in targets:
+              try:
+                  sync(releases, *target)
+              except Exception as error:
+                  errors.append(f"{target[-1]}: {error}")
+          if errors:
+              raise RuntimeError(errors)
+
